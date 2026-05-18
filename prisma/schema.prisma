@@ -1,0 +1,400 @@
+// RoundForge AI – Prisma schéma
+// Databáze: PostgreSQL 16
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────
+// Organizace a uživatelé
+// ─────────────────────────────────────────────
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users User[]
+  teams Team[]
+}
+
+model User {
+  id             String   @id @default(cuid())
+  email          String   @unique
+  passwordHash   String
+  name           String
+  role           UserRole @default(ANALYST)
+  organizationId String
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+  demos        Demo[]
+  comments     Comment[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  deletedAt DateTime?
+
+  @@index([organizationId])
+}
+
+enum UserRole {
+  OWNER    // Vlastník organizace
+  COACH    // Kouč
+  ANALYST  // Analytik
+  IGL      // In-Game Leader
+  PLAYER   // Hráč
+  VIEWER   // Pozorovatel
+}
+
+// ─────────────────────────────────────────────
+// Týmy a hráči
+// ─────────────────────────────────────────────
+
+model Team {
+  id             String @id @default(cuid())
+  name           String
+  organizationId String
+  mapPool        String[] // preferred maps
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+  players      Player[]
+  demos        Demo[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId])
+}
+
+model Player {
+  id       String  @id @default(cuid())
+  steamId  String  @unique
+  name     String
+  realName String?
+  role     String? // IGL, AWP, rifler, support, entry
+  teamId   String
+
+  team         Team          @relation(fields: [teamId], references: [id])
+  roundPlayers RoundPlayer[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([teamId])
+}
+
+// ─────────────────────────────────────────────
+// Dema a zpracování
+// ─────────────────────────────────────────────
+
+model Demo {
+  id               String      @id @default(cuid())
+  filename         String
+  originalFilename String
+  mapName          String
+  matchType        MatchType   @default(SCRIM)
+  fileSize         Int         // bajty
+  storageKey       String      // klíč v S3/disku
+  status           DemoStatus  @default(PENDING)
+  teamId           String
+  uploadedById     String
+
+  team       Team           @relation(fields: [teamId], references: [id])
+  uploadedBy User           @relation(fields: [uploadedById], references: [id])
+  jobs         ProcessingJob[]
+  match        Match?
+  comments     Comment[]
+  opponents    OpponentDemo[]
+  importSource ImportSource?
+
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  deletedAt  DateTime?
+
+  @@index([teamId])
+  @@index([status])
+}
+
+enum MatchType {
+  SCRIM    // Scrim
+  OFFICIAL // Oficiální zápas
+  PRAXI    // Trénink
+}
+
+enum DemoStatus {
+  // ── Nový pipeline ────────────────────────────────────────────
+  UPLOADED   // Soubor uložen na disk, čeká na zařazení do fronty
+  QUEUED     // Zařazen do BullMQ fronty
+  PARSING    // Worker parsuje .dem soubor
+  ANALYZING  // Post-parse analýza (tagging, economy, mapcontrol)
+  DONE       // Hotovo
+  ERROR      // Chyba parsování nebo analýzy
+  // ── Zachováno pro zpětnou kompatibilitu (deprecated) ─────────
+  PENDING    // @deprecated Použijte UPLOADED
+  PROCESSING // @deprecated Použijte PARSING
+}
+
+model ProcessingJob {
+  id         String    @id @default(cuid())
+  demoId     String
+  status     JobStatus @default(QUEUED)
+  progress   Int       @default(0) // 0-100
+  workerId   String?
+  errorMsg   String?
+  startedAt  DateTime?
+  finishedAt DateTime?
+
+  demo Demo @relation(fields: [demoId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([demoId])
+  @@index([status])
+}
+
+enum JobStatus {
+  QUEUED     // Ve frontě
+  RUNNING    // Parsování běží
+  ANALYZING  // Post-parse analýza
+  COMPLETED  // Dokončeno
+  FAILED     // Selhalo
+}
+
+// ─────────────────────────────────────────────
+// Zápas a kola
+// ─────────────────────────────────────────────
+
+model Match {
+  id          String   @id @default(cuid())
+  demoId      String   @unique
+  mapName     String
+  teamCtName  String
+  teamTName   String
+  scoreCt     Int
+  scoreT      Int
+  overtimes   Int      @default(0)
+  playedAt    DateTime?
+  tickrate    Int      @default(128) // 64 nebo 128
+
+  demo   Demo    @relation(fields: [demoId], references: [id], onDelete: Cascade)
+  rounds Round[]
+
+  createdAt DateTime @default(now())
+}
+
+model Round {
+  id             String   @id @default(cuid())
+  matchId        String
+  roundNumber    Int
+  winnerSide     String   // "ct" | "t"
+  endReason      String   // elimination | bomb_planted | bomb_defused | time
+  durationSec    Float
+  // Ekonomika na začátku kola
+  ctEconomy      Int      // celková hodnota CT vybavení ($)
+  tEconomy       Int      // celková hodnota T vybavení ($)
+  ctCash         Int      // hotovost CT na začátku kola
+  tCash          Int      // hotovost T na začátku kola
+  // Auto-tagging
+  autoTag        RoundTag?
+  tagConfidence  Float?   // 0.0–1.0
+  tagDetail      String?  // čitelný popis tagu
+  // Bomb
+  bombPlanted    Boolean  @default(false)
+  bombSite       String?  // "A" | "B"
+  bombDefused    Boolean  @default(false)
+  // Manuální poznámka kouče
+  notes          String?
+
+  match       Match         @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  players     RoundPlayer[]
+  killEvents  KillEvent[]
+  positions   PositionSample[]
+  comments    Comment[]
+
+  createdAt DateTime @default(now())
+
+  @@unique([matchId, roundNumber])
+  @@index([matchId])
+}
+
+enum RoundTag {
+  PISTOL_WIN
+  PISTOL_LOSS
+  ECO_WIN
+  ECO_LOSS
+  FORCE_BUY_WIN
+  FORCE_BUY_LOSS
+  FULL_BUY_WIN
+  FULL_BUY_LOSS
+  SAVE
+  OVERTIME_PISTOL
+  // Situační tagy (rule engine)
+  LOST_5V3
+  LATE_ROTATION
+  FAILED_RETAKE
+  NO_TRADE
+  LOW_UTILITY_USAGE
+  OPENING_DEATH_UNTRADED
+}
+
+model RoundPlayer {
+  id             String  @id @default(cuid())
+  roundId        String
+  steamId        String
+  playerName     String
+  side           String  // "ct" | "t"
+  startHp        Int
+  startArmor     Int     @default(0)
+  hasHelmet      Boolean @default(false)
+  weaponPrimary  String?
+  weaponSecond   String?
+  cashStart      Int
+  cashSpent      Int
+  kills          Int     @default(0)
+  deaths         Int     @default(0)
+  assists        Int     @default(0)
+  damage         Int     @default(0)
+  survived       Boolean @default(false)
+  utilityThrown  Int     @default(0) // počet granátů
+
+  round  Round   @relation(fields: [roundId], references: [id], onDelete: Cascade)
+  player Player? @relation(fields: [steamId], references: [steamId])
+
+  @@index([roundId])
+  @@index([steamId])
+}
+
+model KillEvent {
+  id               String  @id @default(cuid())
+  roundId          String
+  tick             Int
+  timeSec          Float
+  attackerSteamId  String?
+  victimSteamId    String
+  weapon           String
+  headshot         Boolean @default(false)
+  wallbang         Boolean @default(false)
+  blind            Boolean @default(false)
+  attackerX        Float?
+  attackerY        Float?
+  victimX          Float?
+  victimY          Float?
+
+  round Round @relation(fields: [roundId], references: [id], onDelete: Cascade)
+
+  @@index([roundId])
+}
+
+// Samplované pozice hráčů (každých 32 ticků ≈ 0.25s při 128tick)
+model PositionSample {
+  id       String  @id @default(cuid())
+  roundId  String
+  steamId  String
+  tick     Int
+  x        Float
+  y        Float
+  z        Float
+  yaw      Float
+  alive    Boolean @default(true)
+
+  round Round @relation(fields: [roundId], references: [id], onDelete: Cascade)
+
+  @@index([roundId])
+}
+
+// ─────────────────────────────────────────────
+// Komentáře
+// ─────────────────────────────────────────────
+
+model Comment {
+  id      String  @id @default(cuid())
+  body    String
+  userId  String
+  demoId  String?
+  roundId String?
+
+  user  User   @relation(fields: [userId], references: [id])
+  demo  Demo?  @relation(fields: [demoId], references: [id], onDelete: Cascade)
+  round Round? @relation(fields: [roundId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([demoId])
+  @@index([roundId])
+}
+
+// ─────────────────────────────────────────────
+// Příprava na soupeře
+// ─────────────────────────────────────────────
+
+model Opponent {
+  id        String  @id @default(cuid())
+  name      String
+  teamId    String  // tým, který soupeře eviduje
+  notes     String?
+
+  demos OpponentDemo[]
+
+  createdAt DateTime @default(now())
+}
+
+model OpponentDemo {
+  demoId     String
+  opponentId String
+
+  demo     Demo     @relation(fields: [demoId], references: [id], onDelete: Cascade)
+  opponent Opponent @relation(fields: [opponentId], references: [id], onDelete: Cascade)
+
+  @@id([demoId, opponentId])
+}
+
+// ─────────────────────────────────────────────
+// Zdroj importu dema
+// ─────────────────────────────────────────────
+
+model ImportSource {
+  id             String   @id @default(cuid())
+  demoId         String   @unique
+  // Typ zdroje: 'upload' | 'faceit' | 'url'
+  sourceType     String
+  // Pro FACEIT import
+  faceitMatchId  String?
+  faceitRoomId   String?
+  // Pro URL import (přímý odkaz nebo HLTV)
+  sourceUrl      String?
+  // Stav downloadu (pro asynchronní importy)
+  downloadStatus String   @default("done") // 'pending'|'downloading'|'done'|'error'
+  downloadedAt   DateTime?
+  fileSizeBytes  BigInt?
+
+  demo Demo @relation(fields: [demoId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([sourceType])
+}
+
+// ─────────────────────────────────────────────
+// Sdílené reporty
+// ─────────────────────────────────────────────
+
+model SharedReport {
+  id        String   @id @default(cuid())
+  demoId    String
+  token     String   @unique @default(cuid())
+  expiresAt DateTime?
+  viewCount Int      @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@index([token])
+}

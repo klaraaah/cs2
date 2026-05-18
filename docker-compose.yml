@@ -1,0 +1,90 @@
+services:
+  # ── PostgreSQL databáze ──────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    container_name: roundforge_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER:     roundforge
+      POSTGRES_PASSWORD: roundforge
+      POSTGRES_DB:       roundforge
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U roundforge"]
+      interval: 10s
+      timeout:  5s
+      retries:  5
+
+  # ── Redis (BullMQ fronta + rate limiter) ─────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: roundforge_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout:  5s
+      retries:  5
+
+  # ── Next.js aplikace ─────────────────────────────────────────
+  app:
+    build:
+      context:    .
+      dockerfile: Dockerfile
+    container_name: roundforge_app
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL:  "postgresql://roundforge:roundforge@db:5432/roundforge"
+      REDIS_URL:     "redis://redis:6379"
+      JWT_SECRET:    "zmenit-v-produkci-nahodny-klic-32-znaku"
+      NEXTAUTH_URL:  "http://localhost:3000"
+      UPLOADS_DIR:   "/app/uploads"
+      MAX_UPLOAD_MB: "200"
+      NODE_ENV:      "production"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - uploads:/app/uploads
+
+  # ── Demo Parse Worker ─────────────────────────────────────────
+  # Samostatný proces pro zpracování BullMQ jobů.
+  # Škálování: docker-compose up --scale worker=3
+  worker:
+    build:
+      context:    .
+      dockerfile: Dockerfile
+    container_name: roundforge_worker
+    restart: unless-stopped
+    command: ["node", "--import", "tsx/esm", "scripts/start-worker.ts"]
+    environment:
+      DATABASE_URL:         "postgresql://roundforge:roundforge@db:5432/roundforge"
+      REDIS_URL:            "redis://redis:6379"
+      UPLOADS_DIR:          "/app/uploads"
+      WORKER_CONCURRENCY:   "2"
+      NODE_ENV:             "production"
+      LOG_LEVEL:            "info"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - uploads:/app/uploads
+
+volumes:
+  postgres_data:
+  redis_data:
+  uploads:
